@@ -32,6 +32,18 @@
     "--enable-swresample"
   ],
   "platforms": {
+    "linux-x64": {
+      "os": "linux",
+      "cpu": "x64",
+      "requires_nasm": true,
+      "configure": [
+        "--arch=x86_64",
+        "--target-os=linux",
+        "--cc=clang",
+        "--enable-pthreads",
+        "--enable-x86asm"
+      ]
+    },
     "macos-arm64": {
       "os": "macos",
       "cpu": "arm64",

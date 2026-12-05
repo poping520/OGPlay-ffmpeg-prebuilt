@@ -20,6 +20,7 @@
 
 | 平台 | 主机 | 依赖 |
 | --- | --- | --- |
+| `linux-x64` | Linux x86_64 | Clang、GNU Make、binutils、nasm、Python 3.9+ |
 | `macos-arm64` | macOS（Apple Silicon） | Xcode 或 Command Line Tools、Python 3.9+ |
 | `macos-x64` | macOS（交叉编译） | 同上，另需 `nasm` |
 | `android-arm64` | macOS（交叉编译） | Android NDK r30（`30.0.16248370`）、GNU Make、Python 3.9+、宿主 C 编译器 |
@@ -42,6 +43,19 @@ python3 tools/build_ffmpeg.py all --platform macos-arm64
 
 `all` 会先同步源码。单独执行 `build` 前，先运行 `python3 tools/build_ffmpeg.py sync`。
 升级 FFmpeg 时在配置中同步更新 tag 与 commit，再同步对应的 checkout。
+
+Linux x64（Ubuntu/Debian 可用 `sudo apt install clang make binutils nasm` 安装依赖）：
+
+```sh
+python3 tools/build_ffmpeg.py all --platform linux-x64
+```
+
+产物为 `linux-x64/lib/libogplay_ffmpeg.so`，使用 glibc，仅依赖系统库。
+构建会检查 x86-64 ELF、SONAME、公共导出，并运行全部解码样本。
+发布基线为 Ubuntu 24.04、目标 glibc ≥ 2.38；C 编译、合并链接及消费冒烟均使用系统 Clang，
+继续使用 binutils 和 nasm。本次（2026-12-05）工具链为
+`Ubuntu clang version 18.1.3 (1ubuntu1)`；962 个导出不变、9 个样本全部符合预期，
+最高 GLIBC 引用为 2.38，完整验证数据见根目录 README。
 
 Android `arm64-v8a`（API 23）使用 `ANDROID_HOME/ndk/<版本>` 下的工具链，SDK 默认位于
 `~/Library/Android/sdk`。安装清单固定的 NDK 后，在仓库根目录运行：

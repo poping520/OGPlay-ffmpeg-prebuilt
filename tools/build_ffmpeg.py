@@ -54,6 +54,8 @@ WINDOWS_SYSTEM_DLLS = re.compile(
 )
 MACOS_SYSTEM_DYLIBS = ("/usr/lib/libSystem.B.dylib",)
 ANDROID_SYSTEM_LIBS = ("libc.so", "libdl.so", "libm.so")
+LINUX_SYSTEM_LIBS = ("libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2",
+                     "librt.so.1", "libgcc_s.so.1", "ld-linux-x86-64.so.2")
 OS_METADATA_FILES = (".DS_Store", "Thumbs.db", "desktop.ini")
 
 
@@ -300,6 +302,8 @@ def configure_args(config: dict, name: str, prefix: str) -> list[str]:
 
 
 def toolchain_description(plat: dict, env: dict) -> str:
+    if plat["os"] == "linux":
+        return run(["clang", "--version"], env=env, capture=True).splitlines()[0].strip()
     if plat["os"] == "android":
         return run([android_cc(plat), "--version"], env=env, capture=True).splitlines()[0].strip()
     if plat["os"] == "windows":
@@ -431,9 +435,9 @@ def exported_symbol_candidates(config: dict, plat: dict, libs: list[Path],
                 match = line_re.search(line)
                 if match and match.group(2).startswith(prefixes):
                     symbols[match.group(2)] = match.group(1) is None
-    elif plat["os"] == "android":
+    elif plat["os"] in ("android", "linux"):
         for lib in libs:
-            for symbol in android_symbols(lib, env):
+            for symbol in elf_symbols(lib, env, llvm=plat["os"] == "android"):
                 if symbol.startswith(prefixes):
                     symbols[symbol] = False  # Only the Windows export list needs data markers.
     else:
@@ -448,8 +452,9 @@ def exported_symbol_candidates(config: dict, plat: dict, libs: list[Path],
     return dict(sorted(symbols.items()))
 
 
-def android_symbols(path: Path, env: dict, *, dynamic: bool = False) -> set[str]:
-    args = ["llvm-nm", "--format=posix", "--extern-only", "--defined-only"]
+def elf_symbols(path: Path, env: dict, *, dynamic: bool = False,
+                llvm: bool = False) -> set[str]:
+    args = ["llvm-nm" if llvm else "nm", "--format=posix", "--extern-only", "--defined-only"]
     if dynamic:
         args.append("--dynamic")
     output = run([*args, path], env=env, capture=True)
@@ -481,18 +486,20 @@ def link_shared(config: dict, plat: dict, build_dir: Path, prefix: Path, sdk: Pa
         return f"bin/{name}.dll", symbols
 
     (sdk / "lib").mkdir(parents=True)
-    if plat["os"] == "android":
+    if plat["os"] in ("android", "linux"):
         filename = f"lib{name}.so"
         library = sdk / "lib" / filename
         export_map = build_dir / "exports.map"
         public = "".join(f"    {symbol};\n" for symbol in symbols)
         export_map.write_text(f"{{\n  global:\n{public}  local: *;\n}};\n", encoding="utf-8")
-        run([android_cc(plat), "-shared", "-o", library, f"-Wl,-soname,{filename}",
+        cc = android_cc(plat) if plat["os"] == "android" else "clang"
+        run([cc, "-shared", "-o", library, f"-Wl,-soname,{filename}",
              "-Wl,--no-undefined,--gc-sections,--as-needed",
              f"-Wl,--version-script={export_map.name}",
              "-Wl,--whole-archive", *libs, "-Wl,--no-whole-archive", *extras],
             cwd=build_dir, env=env)
-        run(["llvm-strip", "--strip-unneeded", library], env=env)
+        strip = "llvm-strip" if plat["os"] == "android" else "strip"
+        run([strip, "--strip-unneeded", library], env=env)
         return f"lib/{filename}", symbols
 
     export_list = build_dir / "exported_symbols.txt"
@@ -509,8 +516,8 @@ def link_shared(config: dict, plat: dict, build_dir: Path, prefix: Path, sdk: Pa
 
 
 def shared_library_exports(plat: dict, library: Path, env: dict) -> set[str]:
-    if plat["os"] == "android":
-        return android_symbols(library, env, dynamic=True)
+    if plat["os"] in ("android", "linux"):
+        return elf_symbols(library, env, dynamic=True, llvm=plat["os"] == "android")
     if plat["os"] == "windows":
         exports = set()
         for line in run(["dumpbin", "/nologo", "/exports", library], env=env,
@@ -528,7 +535,16 @@ def shared_library_exports(plat: dict, library: Path, env: dict) -> set[str]:
 
 
 def shared_library_dependencies(plat: dict, library: Path, env: dict) -> list[str]:
-    if plat["os"] == "android":
+    if plat["os"] == "linux":
+        output = run(["readelf", "-h", "-d", "-W", library], env=env, capture=True)
+        if not re.search(r"^\s*Class:\s+ELF64\s*$", output, re.M) or not re.search(
+                r"^\s*Machine:\s+Advanced Micro Devices X86-64\s*$", output, re.M):
+            raise BuildError(f"{library.name} is not an x86-64 ELF")
+        if re.findall(r"\(SONAME\).*?\[([^\]]+)\]", output) != [library.name]:
+            raise BuildError(f"{library.name} has an unexpected ELF SONAME")
+        deps = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", output)
+        unexpected = [d for d in deps if d not in LINUX_SYSTEM_LIBS]
+    elif plat["os"] == "android":
         output = run(["llvm-readelf", "-h", "-l", "-d", "-W", library], env=env, capture=True)
         if not re.search(r"^\s*Machine:\s+AArch64\s*$", output, re.M):
             raise BuildError(f"{library.name} is not an AArch64 ELF")
@@ -792,6 +808,11 @@ def compile_smoke(plat: dict, sdk: Path, include: Path, out_dir: Path, env: dict
         shutil.copy2(sdk / "bin" / "ogplay_ffmpeg.dll", out_dir)
         return exe
     exe = out_dir / "smoke"
+    if plat["os"] == "linux":
+        run(["clang", "-std=c11", "-O1", "-Wall", "-Werror", f"-I{include}",
+             SMOKE_SOURCE, "-o", exe, f"-L{sdk / 'lib'}", "-logplay_ffmpeg",
+             f"-Wl,-rpath,{sdk / 'lib'}"], env=env)
+        return exe
     run([apple_tool("clang"), "-std=c11", "-O1", "-Wall", "-Werror", *macos_flags(plat).split(),
          f"-I{include}", SMOKE_SOURCE, "-o", exe, f"-L{sdk / 'lib'}", "-logplay_ffmpeg",
          f"-Wl,-rpath,{sdk / 'lib'}"], env=env)
