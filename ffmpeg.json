@@ -44,6 +44,18 @@
         "--enable-x86asm"
       ]
     },
+    "ios-arm64": {
+      "os": "ios",
+      "host": "macos",
+      "cpu": "arm64",
+      "deployment_target": "14.0",
+      "configure": [
+        "--enable-cross-compile",
+        "--target-os=darwin",
+        "--arch=aarch64",
+        "--enable-pthreads"
+      ]
+    },
     "macos-arm64": {
       "os": "macos",
       "cpu": "arm64",

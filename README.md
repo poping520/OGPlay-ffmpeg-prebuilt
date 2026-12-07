@@ -4,6 +4,10 @@
 构建工具。OGPlay 通过 `third_party/ffmpeg-prebuilt` 使用 SDK。二进制和清单由
 `tools/build_ffmpeg.py` 生成，构建流程见[维护手册](tools/README.md)。
 
+| 平台 | 工具链 | 最低系统 | 验证状态 |
+| --- | --- | --- | --- |
+| iOS arm64 | Xcode 26.3 / iPhoneOS 26.2，Apple clang 17 | iOS 14.0 | 仅链接验证，未在设备运行 |
+
 ## 布局
 
 ```text
@@ -12,6 +16,7 @@ licenses/               FFmpeg 许可证（各平台共用）+ manifest.json
 <platform>/
   manifest.json         源码 tag/commit、configure 参数、组件、库版本、依赖、逐文件 SHA-256
   exports.txt           导出符号列表
+  lib/ogplay_ffmpeg.framework/          iOS 真机 arm64
   lib/libogplay_ffmpeg.dylib            macOS
   lib/libogplay_ffmpeg.so               Android
   lib/libogplay_ffmpeg.so               Linux x64
@@ -66,3 +71,16 @@ Clang，binutils 与 NASM 2.16.01 保持原流程；保留 x86 汇编，不启�
 
 完整日志、耗时及比较记录分别位于忽略的 `.local/clang-linux-x64-build.log`、
 `.local/clang-linux-x64-build.time` 和 `.local/clang-linux-x64-validation.json`。
+
+## iOS arm64
+
+iOS 包为动态 `ogplay_ffmpeg.framework`，保持 LGPL 动态链接；install name 为
+`@rpath/ogplay_ffmpeg.framework/ogplay_ffmpeg`。消费方无需额外宏，使用共用头文件，
+添加 `-F ios-arm64/lib -framework ogplay_ffmpeg`，并在 App 中嵌入 framework、配置其
+运行时 rpath；签名由 App 打包统一完成，本仓库不额外签名。
+
+交叉配置、功能裁剪和 aarch64 汇编与 macOS 一致；962 个公共导出及 `exports.txt`
+与 macOS arm64 逐字节一致。全部对象和 framework 的 arm64、IOS/minos 14.0/sdk 26.2、
+无 bitcode/本机路径、导出及系统依赖检查通过，全部六平台清单校验通过。
+现有 `tests/smoke.c` 已链接 iOS framework，**仅链接验证，未在设备运行**；
+运行时组件、解码样本及 seek 冒烟留到 OGPlay iOS App 上真机验证。

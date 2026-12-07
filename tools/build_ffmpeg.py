@@ -22,6 +22,8 @@ import argparse
 import hashlib
 import json
 import os
+import plistlib
+import time
 import platform as host_platform
 import re
 import shlex
@@ -254,6 +256,10 @@ def macos_arch(plat: dict) -> str:
     return "arm64" if plat["cpu"] == "arm64" else "x86_64"
 
 
+def ios_flags() -> list[str]:
+    return ["--target=arm64-apple-ios14.0", "-isysroot",
+            run(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], capture=True).strip()]
+
 def macos_flags(plat: dict) -> str:
     return f"-arch {macos_arch(plat)} -mmacosx-version-min={plat['deployment_target']}"
 
@@ -288,7 +294,12 @@ def configure_args(config: dict, name: str, prefix: str) -> list[str]:
     args = [f"--prefix={prefix}", *config["configure_common"], *plat["configure"]]
     for kind, names in config["components"].items():
         args.append(f"--enable-{kind}={','.join(names)}")
-    if plat["os"] == "macos":
+    if plat["os"] == "ios":
+        # Relative SDK link keeps av*_configuration() free of machine paths.
+        flags = "--target=arm64-apple-ios14.0 -isysroot ios-sdk -include ios-sdk-version.h"
+        args += ["--cc=clang", "--ar=ar", "--ranlib=ranlib", "--nm=nm", "--strip=strip",
+                 f"--extra-cflags={flags}", f"--extra-ldflags={flags}"]
+    elif plat["os"] == "macos":
         flags = macos_flags(plat)
         args += [f"--cc={apple_tool('clang')}", f"--ar={apple_tool('ar')}",
                  f"--ranlib={apple_tool('ranlib')}", f"--nm={apple_tool('nm')}",
@@ -340,6 +351,10 @@ def configure_and_make(config: dict, name: str, build_dir: Path, destdir: Path,
         run_bash(f"make -j{jobs} && {install}", cwd=build_dir, env=env)
     else:
         args = configure_args(config, name, CONFIGURE_PREFIX)
+        if plat["os"] == "ios":
+            version = run(["xcrun", "--sdk", "iphoneos", "--show-sdk-version"], capture=True).strip().replace(".", ", ")
+            (build_dir / "ios-sdk-version.h").write_text("#ifdef __ASSEMBLER__\n.build_version ios, 14, 0 sdk_version " + version + "\n#endif\n", encoding="utf-8")
+            (build_dir / "ios-sdk").symlink_to(Path(ios_flags()[-1]), target_is_directory=True)
         run([SOURCE / "configure", *args], cwd=build_dir, env=env)
         run(["make", f"-j{jobs}"], cwd=build_dir, env=env)
         run(["make", "install", f"DESTDIR={destdir}"], cwd=build_dir, env=env)
@@ -504,13 +519,29 @@ def link_shared(config: dict, plat: dict, build_dir: Path, prefix: Path, sdk: Pa
 
     export_list = build_dir / "exported_symbols.txt"
     export_list.write_text("".join(f"_{s}\n" for s in symbols), encoding="utf-8")
-    library = sdk / "lib" / f"lib{name}.dylib"
+    if plat["os"] == "ios":
+        framework = sdk / "lib" / f"{name}.framework"
+        framework.mkdir()
+        library = framework / name
+        install_name = f"@rpath/{name}.framework/{name}"
+        flags = ios_flags()
+    else:
+        library = sdk / "lib" / f"lib{name}.dylib"
+        install_name = f"@rpath/lib{name}.dylib"
+        flags = macos_flags(plat).split()
     force_load = [f"-Wl,-force_load,{lib}" for lib in libs]
-    run([apple_tool("clang"), "-dynamiclib", *macos_flags(plat).split(), "-o", library,
-         "-install_name", f"@rpath/lib{name}.dylib", *force_load,
+    run([apple_tool("clang"), "-dynamiclib", *flags, "-o", library,
+         "-install_name", install_name, *force_load,
          "-Wl,-dead_strip", "-Wl,-dead_strip_dylibs",
          f"-Wl,-exported_symbols_list,{export_list}", *extras], cwd=build_dir, env=env)
     run([apple_tool("strip"), "-x", library])
+    if plat["os"] == "ios":
+        plist = dict(CFBundleExecutable=name, CFBundleIdentifier="org.ogplay.ffmpeg",
+                     CFBundlePackageType="FMWK", CFBundleSupportedPlatforms=["iPhoneOS"],
+                     MinimumOSVersion="14.0", CFBundleShortVersionString=load_config()["ffmpeg"]["tag"].removeprefix("n"),
+                     CFBundleVersion="1")
+        (framework / "Info.plist").write_bytes(plistlib.dumps(plist))
+        return f"lib/{name}.framework/{name}", symbols
     run([apple_tool("codesign"), "--force", "--sign", "-", library])
     return f"lib/lib{name}.dylib", symbols
 
@@ -600,7 +631,35 @@ def copy_licenses(sdk: Path) -> None:
         shutil.copy2(SOURCE / name, licenses / f"FFmpeg-{name}")
 
 
+def check_ios_load_commands(path: Path, count: int) -> None:
+    arch = run([apple_tool("lipo"), "-archs", path], capture=True).strip()
+    if arch != "arm64":
+        raise BuildError(f"Expected thin arm64: {path}: {arch}")
+    output = run([apple_tool("otool"), "-l", path], capture=True)
+    versions = re.findall(r"cmd LC_BUILD_VERSION\n\s*cmdsize \d+\n\s*platform (\S+)\n\s*minos (\S+)\n\s*sdk (\S+)", output)
+    if len(versions) != count or any(v not in (("2", "14.0", "26.2"), ("IOS", "14.0", "26.2")) for v in versions):
+        raise BuildError(f"Incorrect iOS deployment metadata: {path}: {versions}")
+    if "segname __LLVM" in output or "segname __DWARF" in output:
+        raise BuildError(f"Bitcode/debug sections: {path}")
+    if any(p in path.read_bytes() for p in (b"/Users/", b"/home/", b"/private/var/")):
+        raise BuildError(f"Machine path found: {path}")
+
+
+def verify_ios_structure(build_dir: Path, library: Path) -> None:
+    objects = sorted(build_dir.rglob("*.o"))
+    if not objects:
+        raise BuildError("No iOS objects")
+    for obj in objects:
+        check_ios_load_commands(obj, 1)
+    check_ios_load_commands(library, 1)
+    expected = "@rpath/ogplay_ffmpeg.framework/ogplay_ffmpeg"
+    if run([apple_tool("otool"), "-D", library], capture=True).splitlines()[1:] != [expected]:
+        raise BuildError("Framework install name mismatch")
+    print(f"iOS structure verified: {len(objects)} objects and framework")
+
+
 def build(config: dict, name: str) -> Path:
+    started = time.monotonic()
     plat = platform_config(config, name)
     require_host(plat, name)
     check_source(config)
@@ -611,6 +670,11 @@ def build(config: dict, name: str) -> Path:
     else:
         env = dict(os.environ)
 
+    if plat["os"] == "ios":
+        for key in ("CC", "CFLAGS", "CPPFLAGS", "CXXFLAGS", "LDFLAGS", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET"):
+            env.pop(key, None)
+        clang = run(["xcrun", "--sdk", "iphoneos", "-f", "clang"], capture=True).strip()
+        env["PATH"] = str(Path(clang).parent) + os.pathsep + env.get("PATH", os.defpath)
     base = BUILD_ROOT / name
     build_dir, destdir, stage = base / "obj", base / "install", base / "stage"
     for path in (build_dir, destdir, stage):
@@ -636,6 +700,11 @@ def build(config: dict, name: str) -> Path:
     dependencies = shared_library_dependencies(plat, sdk / library, env)
     (sdk / "exports.txt").write_text("".join(f"{s}\n" for s in sorted(exports)),
                                      encoding="utf-8")
+    if plat["os"] == "ios":
+        baseline = ROOT / "macos-arm64/exports.txt"
+        if baseline.read_bytes() != (sdk / "exports.txt").read_bytes():
+            raise BuildError("iOS exports differ from macOS: missing=" + str(sorted(set(baseline.read_text().splitlines()) - exports)) + ", extra=" + str(sorted(exports - set(baseline.read_text().splitlines()))))
+        verify_ios_structure(build_dir, sdk / library)
     copy_licenses(sdk)
 
     info = {
@@ -657,6 +726,15 @@ def build(config: dict, name: str) -> Path:
     }
     if plat.get("deployment_target"):
         info["deployment_target"] = plat["deployment_target"]
+    if plat["os"] == "ios":
+        info.update(minimum_ios="14.0", sdk_version=run(["xcrun", "--sdk", "iphoneos", "--show-sdk-version"], capture=True).strip(),
+                    xcode_version=run(["xcodebuild", "-version"], capture=True).strip(),
+                    consumer_defines=[], system_frameworks=[], system_libraries=[],
+                    link_order=["-framework", "ogplay_ffmpeg"],
+                    install_name="@rpath/ogplay_ffmpeg.framework/ogplay_ffmpeg",
+                    verification="all objects and framework IOS arm64 minos 14.0 sdk 26.2; exports identical to macOS",
+                    known_gaps=["仅链接验证，未在设备运行；运行时冒烟留待 OGPlay iOS App 真机验证"],
+                    elapsed_seconds=round(time.monotonic() - started, 3))
     write_json(stage / "build-info.json", info)
     size = (sdk / library).stat().st_size
     print(f"built {name}: {library} {size / 1024:.0f} KiB, {len(exports)} exports, "
@@ -808,6 +886,12 @@ def compile_smoke(plat: dict, sdk: Path, include: Path, out_dir: Path, env: dict
         shutil.copy2(sdk / "bin" / "ogplay_ffmpeg.dll", out_dir)
         return exe
     exe = out_dir / "smoke"
+    if plat["os"] == "ios":
+        run([apple_tool("clang"), "-std=c11", "-O1", "-Wall", "-Werror", *ios_flags(),
+             f"-I{include}", SMOKE_SOURCE, "-o", exe, "-F", sdk / "lib", "-framework", "ogplay_ffmpeg"])
+        check_ios_load_commands(exe, 1)
+        print("iOS smoke linked; not executed")
+        return exe
     if plat["os"] == "linux":
         run(["clang", "-std=c11", "-O1", "-Wall", "-Werror", f"-I{include}",
              SMOKE_SOURCE, "-o", exe, f"-L{sdk / 'lib'}", "-logplay_ffmpeg",
@@ -848,6 +932,8 @@ def smoke(config: dict, name: str, prebuilt: Path) -> None:
     env = msvc_environment() if plat["os"] == "windows" else dict(os.environ)
     exe = compile_smoke(plat, sdk, include, BUILD_ROOT / name / "smoke", env)
 
+    if plat["os"] == "ios":
+        return
     listing = smoke_json(exe, ["--list"], env)
     for library, (runtime, header) in listing["versions"].items():
         if runtime != header:

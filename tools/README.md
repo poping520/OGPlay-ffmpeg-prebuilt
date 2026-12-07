@@ -130,3 +130,28 @@ MSYS2 的依赖需先在其终端中安装：`pacman -S --needed make nasm diffu
 `shared_licenses` 引用该目录，记录源码 tag、commit 与完整 configure 参数。
 单独分发任一平台时须一并携带共享许可证目录。
 对应源码为 `ffmpeg.json` 固定的上游提交及本仓库构建脚本。
+
+## iOS arm64
+
+Xcode 26.3 / iPhoneOS 26.2，最低 iOS 14.0，仅真机 arm64：
+
+```sh
+python3 tools/build_ffmpeg.py sync
+python3 tools/build_ffmpeg.py build --platform ios-arm64
+python3 tools/build_ffmpeg.py package --platform ios-arm64
+python3 tools/build_ffmpeg.py smoke --platform ios-arm64
+python3 tools/build_ffmpeg.py verify
+# 等价的完整流程：python3 tools/build_ffmpeg.py all --platform ios-arm64
+```
+
+通过 `xcrun --sdk iphoneos --show-sdk-path` 和 `-f clang` 获取 SDK/编译器。
+configure 使用 `--enable-cross-compile --target-os=darwin --arch=aarch64`，保留汇编。
+相对 `ios-sdk` 链接避免 FFmpeg 的配置字符串记录本机路径，生成的汇编专用预包含头
+只补充 `.build_version` 的 SDK 版本，不修改上游源码。构建逐对象验证 IOS、arm64、
+minos 14.0、sdk 26.2，拒绝 bitcode/本机路径，导出列表必须逐字节匹配 macOS arm64。
+
+发布物为 `ios-arm64/lib/ogplay_ffmpeg.framework/`，含二进制与 `Info.plist`。
+使用导出白名单和与 macOS 相同的 strip 规则，但不调用 codesign；链接器自动产生的
+ad-hoc 签名保留。`verify` 校验全部平台清单；`smoke` 仅编译链接现有 `tests/smoke.c`，
+产物位于 `.local/build/ios-arm64/smoke/`，不运行、不连接设备。
+运行时冒烟留到 OGPlay iOS App 上真机验证。
